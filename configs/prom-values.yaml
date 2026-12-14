@@ -1,0 +1,29 @@
+alertmanager:
+  enabled: false
+pushgateway:
+  enabled: false
+kube-state-metrics:
+  enabled: false
+prometheus-node-exporter:
+  enabled: true
+
+server:
+  retention: 6h
+  persistentVolume:
+    enabled: false
+  extraScrapeConfigs: |
+    - job_name: 'demo-python'
+      metrics_path: /metrics
+      scrape_interval: 10s
+      kubernetes_sd_configs:
+        - role: pod
+          namespaces:
+            names:
+              - sre-lab
+      relabel_configs:
+        - source_labels: [__meta_kubernetes_pod_label_app]
+          action: keep
+          regex: demo-python
+        - source_labels: [__meta_kubernetes_pod_container_port_number]
+          action: keep
+          regex: "8000"

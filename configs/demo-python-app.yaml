@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-python-code
+  namespace: sre-lab
+data:
+  app.py: |
+    import json
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    START_TIME = time.time()
+    REQUEST_COUNT = 0
+    ERROR_COUNT = 0
+    LATENCY_SUM = 0.0
+
+    def log_json(level, msg, **extra):
+        payload = {"ts": round(time.time(), 3), "level": level, "msg": msg, **extra}
+        print(json.dumps(payload), flush=True)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            global REQUEST_COUNT, ERROR_COUNT, LATENCY_SUM
+            t0 = time.perf_counter()
+            path = urlparse(self.path).path
+            REQUEST_COUNT += 1
+
+            if path == "/healthz":
+                body = b"ok\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/metrics":
+                uptime = time.time() - START_TIME
+                avg_lat = (LATENCY_SUM / REQUEST_COUNT) if REQUEST_COUNT else 0.0
+                lines = [
+                    "# HELP demo_requests_total Total HTTP requests received",
+                    "# TYPE demo_requests_total counter",
+                    f"demo_requests_total {REQUEST_COUNT}",
+                    "# HELP demo_errors_total Total HTTP error responses",
+                    "# TYPE demo_errors_total counter",
+                    f"demo_errors_total {ERROR_COUNT}",
+                    "# HELP demo_request_avg_latency_seconds Average request latency in seconds",
+                    "# TYPE demo_request_avg_latency_seconds gauge",
+                    f"demo_request_avg_latency_seconds {avg_lat:.6f}",
+                    "# HELP demo_uptime_seconds Process uptime in seconds",
+                    "# TYPE demo_uptime_seconds gauge",
+                    f"demo_uptime_seconds {uptime:.2f}",
+                ]
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/error":
+                time.sleep(0.05)
+                ERROR_COUNT += 1
+                dt = time.perf_counter() - t0
+                LATENCY_SUM += dt
+                log_json("ERROR", "simulated failure", path=path, latency_s=round(dt, 4))
+                body = b"simulated error\n"
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            time.sleep(0.01)
+            dt = time.perf_counter() - t0
+            LATENCY_SUM += dt
+            log_json("INFO", "handled request", path=path, latency_s=round(dt, 4))
+            body = b"hello from demo-python\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            # Suppress default stderr HTTP access log so stdout stays clean JSON
+            return
+
+    if __name__ == "__main__":
+        log_json("INFO", "starting demo-python server", port=8000)
+        server = ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
+        server.serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-python
+  namespace: sre-lab
+  labels:
+    app: demo-python
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-python
+  template:
+    metadata:
+      labels:
+        app: demo-python
+    spec:
+      containers:
+        - name: app
+          image: python:3.12-slim
+          command: ["python3", "/app/app.py"]
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: demo-python-code
