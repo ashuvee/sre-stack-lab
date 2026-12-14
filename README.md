@@ -12,6 +12,12 @@ Each telemetry signal uses a dedicated pipeline in the `sre-lab` namespace:
 
 All components disable `PersistentVolumeClaim` storage and use `emptyDir` volumes so pods schedule without a `StorageClass`.
 
+### Prerequisites
+
+- A Kubernetes cluster (tested on an ephemeral 3-node iximiuz cluster with `kubectl` and Helm `v4.3.3`)
+- `kubectl` configured for your target cluster
+- `helm` v3+ / v4+
+
 ---
 
 ## 2. System Architecture
@@ -68,7 +74,66 @@ flowchart LR
 
 ---
 
-## 4. Issues Resolved During Setup
+## 4. Deployment & Quickstart
+
+### 4.1 Add Helm Repositories
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+helm repo update
+```
+
+### 4.2 Create Namespace and Deploy the Stack
+
+```bash
+kubectl create namespace sre-lab
+
+# Demo application (metrics on :8000/metrics, JSON logs on stdout)
+kubectl apply -f configs/demo-python-app.yaml
+
+# Metrics
+helm upgrade --install prometheus prometheus-community/prometheus \
+  -n sre-lab -f configs/prom-values.yaml
+
+# Logs
+helm upgrade --install loki grafana/loki \
+  -n sre-lab -f configs/loki-values.yaml
+helm upgrade --install alloy grafana/alloy \
+  -n sre-lab -f configs/alloy-values.yaml
+
+# Traces
+helm upgrade --install tempo grafana/tempo \
+  -n sre-lab -f configs/tempo-values.yaml
+helm upgrade --install otel-collector open-telemetry/opentelemetry-collector \
+  -n sre-lab -f configs/otel-values.yaml
+
+# Visualization
+helm upgrade --install grafana grafana/grafana \
+  -n sre-lab -f configs/grafana-values.yaml
+```
+
+### 4.3 Access Grafana & Verify Pipelines
+
+Forward Grafana to `localhost:3000` (configured in `configs/grafana-values.yaml` with username `admin` and password `admin123`, or decode it from the cluster Secret):
+
+```bash
+kubectl get secret -n sre-lab grafana -o jsonpath="{.data.admin-password}" | base64 -d; echo
+kubectl port-forward -n sre-lab svc/grafana 3000:80
+```
+
+Run the verification script to check pods, Loki labels, and send a synthetic OTLP/HTTP trace through `otel-collector` to Tempo:
+
+```bash
+bash commands.sh
+```
+
+> **Note on `demo-python`**: `configs/demo-python-app.yaml` runs `python:3.12-slim` on port `8000` and exposes `/`, `/error`, `/healthz`, and `/metrics` (`demo_requests_total`, `demo_errors_total`, `demo_request_avg_latency_seconds`, `demo_uptime_seconds`) with JSON logs on stdout. It does not emit OTel traces directly; tracing is verified via the synthetic OTLP payload in `commands.sh`.
+
+---
+
+## 5. Issues Resolved During Setup
 
 1. **Unbound PersistentVolumeClaims (`prometheus-server`, `loki-0`)**:
    - **Cause**: The playground cluster has no default `StorageClass` to bind `PersistentVolumeClaim` objects.
@@ -88,27 +153,27 @@ flowchart LR
 
 ---
 
-## 5. Verification & Proof Screenshots
+## 6. Verification & Proof Screenshots
 
-### 5.1 Grafana Data Sources Configuration
+### 6.1 Grafana Data Sources Configuration
 
 Grafana displays the three configured data sources (`Loki`, `Prometheus`, and `Tempo`) under **Connections -> Data sources** before updating the Tempo URL port to `3200`:
 
 ![Grafana Data Sources Configuration](screenshots/01-grafana-datasources.png)
 
-### 5.2 Metrics Verification (Prometheus)
+### 6.2 Metrics Verification (Prometheus)
 
 Querying `up` in **Explore -> Prometheus** confirms active scrape targets in the cluster:
 
 ![Prometheus Metrics Verification](screenshots/02-prometheus-explore.png)
 
-### 5.3 Logs Verification (Loki + Grafana Alloy)
+### 6.3 Logs Verification (Loki + Grafana Alloy)
 
 Querying `{namespace="sre-lab"}` in **Explore -> Loki** displays log volume metrics and pod log streams collected by Grafana Alloy:
 
 ![Loki Logs Verification](screenshots/03-loki-explore.png)
 
-### 5.4 Traces Verification (OTel Collector + Tempo)
+### 6.4 Traces Verification (OTel Collector + Tempo)
 
 Sending a test OTLP HTTP span to `otel-collector-opentelemetry-collector:4318/v1/traces` exports the trace to Tempo. Querying trace ID `0102030405060708090a0b0c0d0e0f10` in **Explore -> Tempo** displays the `sre-lab-trace-test: verify-trace-pipeline` span (`50ms` duration):
 
@@ -116,13 +181,23 @@ Sending a test OTLP HTTP span to `otel-collector-opentelemetry-collector:4318/v1
 
 ---
 
-## 6. Repository Structure
+## 7. Repository Structure
 
-- `README.md`: Architecture diagram, setup notes, and verification proof.
-- `commands.sh`: Verification and port-forwarding commands (`kubectl port-forward` and `labctl port-forward`).
+- `README.md`: Architecture diagram, deployment guide, setup notes, and verification proof.
+- `commands.sh`: Verification and port-forwarding commands (`kubectl port-forward`, `labctl port-forward`, Loki label check, and OTLP trace test).
+- `configs/demo-python-app.yaml`: Demo Python HTTP app (`ConfigMap` + `Deployment`) exposing `/metrics` and JSON logs.
 - `configs/prom-values.yaml`: Prometheus Helm values (`emptyDir`, `demo-python` scrape config).
 - `configs/loki-values.yaml`: Loki `SingleBinary` Helm values (`emptyDir` at `/var/loki`).
 - `configs/alloy-values.yaml`: Grafana Alloy Helm values (logs-only pipeline with Kubernetes label relabeling).
+- `configs/tempo-values.yaml`: Tempo Helm values (`emptyDir`, OTLP gRPC/HTTP enabled).
 - `configs/otel-values.yaml`: OpenTelemetry Collector Helm values (`traces`-only pipeline to `tempo:4317`).
 - `configs/grafana-values.yaml`: Grafana Helm values with pre-configured Prometheus, Loki, and Tempo (`:3200`) data sources.
-- `screenshots/`: Verification screenshots referenced in Section 5.
+- `screenshots/`: Verification screenshots referenced in Section 6.
+
+---
+
+## 8. Cleanup
+
+```bash
+kubectl delete namespace sre-lab
+```
